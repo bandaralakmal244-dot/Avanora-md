@@ -1,3 +1,4 @@
+
 const express = require('express');
 const fs = require('fs-extra');
 const path = require('path');
@@ -5,8 +6,9 @@ const pino = require('pino');
 const config = require('./config');
 const axios = require('axios');
 const mongoose = require('mongoose');
-const moment = require('moment-timezone'); 
-const Jimp = require('jimp'); 
+const moment = require('moment-timezone');
+const NodeCache = require('node-cache');
+const util = require('util');
 
 const {
     default: makeWASocket,
@@ -15,112 +17,162 @@ const {
     getContentType,
     fetchLatestBaileysVersion,
     makeCacheableSignalKeyStore,
-    jidNormalizedUser,
-    downloadContentFromMessage,
-    proto,
-    prepareWAMessageMedia,
-    Browsers,
-    generateWAMessageFromContent,
-    generateForwardMessageContent,
-    S_WHATSAPP_NET
+    jidNormalizedUser
 } = require('@whiskeysockets/baileys');
 
-const { getBuffer, getGroupAdmins, getRandom, h2k, isUrl, Json, runtime, fetchJson } = require('./lib/functions');
+const {
+    getBuffer,
+    getGroupAdmins,
+    runtime,
+    fetchJson
+} = require('./lib/functions');
+
 const { sms } = require('./lib/msg');
-const NodeCache = require('node-cache');
-const util = require('util');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const SESSION_BASE_PATH = './sessions';
-const msgRetryCounterCache = new NodeCache();
+const SESSION_BASE_PATH = path.join(__dirname, 'sessions');
 
 require('events').EventEmitter.defaultMaxListeners = 500;
-const delay = ms => new Promise(res => setTimeout(res, ms));
-const MONGODB_URI = process.env.MONGODB_URI || 'MONGODB_URI මෙතනට දාන්න (MongoDB connection string)';
-mongoose.connect(MONGODB_URI)
-    .then(() => console.log('𝐌ᴏɴɢᴏ𝐃𝐁 𝐂ᴏɴɴᴇᴄᴛᴇᴅ ✅ '))
-    .catch(err => console.log('❌ 𝐌ᴏɴɢᴏ𝐃𝐁 ᴇʀʀᴏ:', err));
 
-const SessionSchema = new mongoose.Schema({ sessionId: String, data: Object });
-const Session = mongoose.model('fgfgfgdfgdfd', SessionSchema);
-const UserConfigSchema = new mongoose.Schema({ number: String, config: Object, updatedAt: Date });
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+const MONGODB_URI = process.env.MONGODB_URI;
+
+if (!MONGODB_URI) {
+    console.error('ERROR: MONGODB_URI environment variable is missing!');
+}
+
+const SessionSchema = new mongoose.Schema({
+    sessionId: { type: String, unique: true },
+    data: Object
+});
+
+const UserConfigSchema = new mongoose.Schema({
+    number: { type: String, unique: true },
+    config: Object,
+    updatedAt: Date
+});
+
+const NewsletterReactSchema = new mongoose.Schema({
+    jid: { type: String, unique: true },
+    emojis: Array,
+    addedAt: Date
+});
+
+const Session = mongoose.model('AvanoraSession', SessionSchema);
 const UserConfigModel = mongoose.model('UserConfig', UserConfigSchema);
-const NewsletterReactSchema = new mongoose.Schema({ jid: String, emojis: Array, addedAt: Date });
 const NewsletterReactModel = mongoose.model('NewsletterReact', NewsletterReactSchema);
+
+let mongoConnected = false;
+
+async function connectMongo() {
+    if (!MONGODB_URI) {
+        throw new Error('MONGODB_URI is not configured');
+    }
+
+    await mongoose.connect(MONGODB_URI);
+    mongoConnected = true;
+    console.log('MongoDB Connected ✅');
+}
 
 async function setUserConfigInMongo(number, conf) {
     try {
-        const sanitized = number.replace(/[^0-9]/g, '');
-        await UserConfigModel.findOneAndUpdate({ number: sanitized }, { number: sanitized, config: conf, updatedAt: new Date() }, { upsert: true });
-    } catch (e) { console.error('setUserConfigInMongo Error:', e); }
+        const sanitized = String(number).replace(/\D/g, '');
+
+        await UserConfigModel.findOneAndUpdate(
+            { number: sanitized },
+            {
+                number: sanitized,
+                config: conf,
+                updatedAt: new Date()
+            },
+            { upsert: true }
+        );
+    } catch (error) {
+        console.error('User config save error:', error);
+    }
 }
+
 async function loadUserConfigFromMongo(number) {
     try {
-        const sanitized = number.replace(/[^0-9]/g, '');
-        const doc = await UserConfigModel.findOne({ number: sanitized });
+        const sanitized = String(number).replace(/\D/g, '');
+
+        const doc = await UserConfigModel.findOne({
+            number: sanitized
+        });
+
         return doc ? doc.config : null;
-    } catch (e) { console.error('loadUserConfigFromMongo Error:', e); return null; }
+    } catch (error) {
+        console.error('User config load error:', error);
+        return null;
+    }
 }
+
 async function addNewsletterReactConfig(jid, emojis = []) {
     try {
-        await NewsletterReactModel.findOneAndUpdate({ jid }, { jid, emojis, addedAt: new Date() }, { upsert: true });
-        console.log(`Added react-config for ${jid}`);
-    } catch (e) { console.error('addNewsletterReactConfig', e); }
+        await NewsletterReactModel.findOneAndUpdate(
+            { jid },
+            {
+                jid,
+                emojis,
+                addedAt: new Date()
+            },
+            { upsert: true }
+        );
+    } catch (error) {
+        console.error('Newsletter config error:', error);
+    }
 }
+
 async function listNewsletterReactsFromMongo() {
     try {
         const docs = await NewsletterReactModel.find({});
-        return docs.map(d => ({ jid: d.jid, emojis: Array.isArray(d.emojis) ? d.emojis : [] }));
-    } catch (e) { return []; }
-}
-
-const BOT_NAME_FANCY = config.BOT_NAME || "AVANORA MD";
-function formatMessage(title, content, footer) { return `*${title}*\n\n${content}\n\n> *${footer}*`; }
-function generateOTP(){ return Math.floor(100000 + Math.random() * 900000).toString(); }
-function getSriLankaTimestamp(){ return moment().tz('Asia/Colombo').format('YYYY-MM-DD HH:mm:ss'); }
-async function resize(image, width, height) {
-    let oyy = await Jimp.read(image);
-    return await oyy.resize(width, height).getBufferAsync(Jimp.MIME_JPEG);
-}
-fs.readdirSync("./plugins/").forEach((plugin) => {
-    if (path.extname(plugin).toLowerCase() == ".js") require("./plugins/" + plugin);
-});
-console.log('𝐀ʟʟ 𝐏ʟᴜɢɪɴꜱ 𝐈ɴꜱᴛᴀʟʟᴇᴅ ⚡');
-
-const events = require('./command');
-const commandMap = new Map();
-for (const cmd of events.commands) {
-    if (cmd.pattern) commandMap.set(cmd.pattern, cmd);
-    if (cmd.alias) {
-        for (const alias of cmd.alias) {
-            if (!commandMap.has(alias)) commandMap.set(alias, cmd);
-        }
+        return docs.map(doc => ({
+            jid: doc.jid,
+            emojis: Array.isArray(doc.emojis) ? doc.emojis : []
+        }));
+    } catch (error) {
+        console.error('Newsletter list error:', error);
+        return [];
     }
 }
-app.use(express.static(path.join(__dirname, 'public')));
+
 const activeSockets = {};
 global.activeSockets = activeSockets;
+
 const keepAliveTimers = {};
 const reconnectTimers = {};
-const fileCache = {};
 const saveDebounceTimers = {};
+const fileCache = {};
+const pairingRequests = new Set();
+
+const logger = pino({ level: 'silent' });
 
 function cleanupSession(sessionId) {
-    if (keepAliveTimers[sessionId]) clearInterval(keepAliveTimers[sessionId]);
-    if (reconnectTimers[sessionId]) clearTimeout(reconnectTimers[sessionId]);
-    if (saveDebounceTimers[sessionId]) clearTimeout(saveDebounceTimers[sessionId]);
-    
-    delete keepAliveTimers[sessionId];
-    delete reconnectTimers[sessionId];
-    delete saveDebounceTimers[sessionId];
+    if (keepAliveTimers[sessionId]) {
+        clearInterval(keepAliveTimers[sessionId]);
+        delete keepAliveTimers[sessionId];
+    }
+
+    if (reconnectTimers[sessionId]) {
+        clearTimeout(reconnectTimers[sessionId]);
+        delete reconnectTimers[sessionId];
+    }
+
+    if (saveDebounceTimers[sessionId]) {
+        clearTimeout(saveDebounceTimers[sessionId]);
+        delete saveDebounceTimers[sessionId];
+    }
 
     const sock = activeSockets[sessionId];
+
     if (sock) {
         try {
             sock.ev.removeAllListeners();
-            sock.ws?.terminate?.();
-        } catch (e) {}
+            sock.ws?.close?.();
+        } catch (error) {}
+
         delete activeSockets[sessionId];
     }
 }
@@ -128,233 +180,429 @@ function cleanupSession(sessionId) {
 async function restoreSession(sessionId, sessionPath) {
     try {
         const session = await Session.findOne({ sessionId });
-        if (!session) return false;
+
+        if (!session || !session.data) return false;
+
         await fs.ensureDir(sessionPath);
-        for (const file in session.data) {
-            await fs.writeFile(path.join(sessionPath, file), session.data[file]);
+
+        for (const [file, content] of Object.entries(session.data)) {
+            const filePath = path.join(sessionPath, path.basename(file));
+            await fs.writeFile(filePath, content);
         }
-        console.log('✅ 𝐑ᴇꜱᴛᴏʀᴇ 𝐒𝐮𝐜𝐜𝐞𝐬𝐬:', sessionId); 
+
+        console.log('Session restored:', sessionId);
         return true;
-    } catch (err) {
+    } catch (error) {
+        console.error('Restore session error:', error);
         return false;
     }
 }
 
-
 async function saveSession(sessionId, sessionPath) {
     try {
-        if (!await fs.pathExists(sessionPath)) return;
+        if (!mongoConnected) return;
+        if (!(await fs.pathExists(sessionPath))) return;
+
         const files = await fs.readdir(sessionPath);
-        let data = {};
-        let hasChanges = false;
-        const cacheKeyCount = `${sessionId}:_count`;
-        if (fileCache[cacheKeyCount] !== files.length) {
-            fileCache[cacheKeyCount] = files.length;
-            hasChanges = true;
-        }
+        const data = {};
 
         for (const file of files) {
-            try {
-                const content = await fs.readFile(path.join(sessionPath, file), 'utf-8');
-                const cacheKey = `${sessionId}:${file}`;
-                if (fileCache[cacheKey] !== content) {
-                    fileCache[cacheKey] = content;
-                    hasChanges = true;
-                }
-                data[file] = content;
-            } catch (e) {}
+            const fullPath = path.join(sessionPath, file);
+
+            if (!(await fs.stat(fullPath)).isFile()) continue;
+
+            const content = await fs.readFile(fullPath, 'utf8');
+            data[file] = content;
         }
-        if (!hasChanges) return;
-        await Session.findOneAndUpdate({ sessionId }, { data }, { upsert: true });
-    } catch (err) {}
+
+        await Session.findOneAndUpdate(
+            { sessionId },
+            { sessionId, data },
+            { upsert: true }
+        );
+
+        console.log('Session saved:', sessionId);
+    } catch (error) {
+        console.error('Session save error:', error);
+    }
 }
 
 function debouncedSaveSession(sessionId, sessionPath) {
-    if (saveDebounceTimers[sessionId]) clearTimeout(saveDebounceTimers[sessionId]);
+    if (saveDebounceTimers[sessionId]) {
+        clearTimeout(saveDebounceTimers[sessionId]);
+    }
+
     saveDebounceTimers[sessionId] = setTimeout(async () => {
         delete saveDebounceTimers[sessionId];
         await saveSession(sessionId, sessionPath);
-    }, 3000); 
+    }, 2000);
 }
 
 async function setupStatusHandlers(socket, sessionNumber) {
     socket.ev.on('messages.upsert', async ({ messages }) => {
-        const message = messages[0];
-        if (!message?.key || message.key.remoteJid !== 'status@broadcast' || !message.key.participant) return;
-        try {
-            let userEmojis = config.REACT_EMOJIS || ['❤️']; 
-            let autoViewStatus = config.AUTO_READ_STATUS; 
-            let autoLikeStatus = config.AUTO_REACT; 
-            let autoRecording = config.AUTO_RECORDING; 
-            
-            if (sessionNumber) {
-                const userConfig = await loadUserConfigFromMongo(sessionNumber) || {};
-                if (userConfig.REACT_EMOJIS && userConfig.REACT_EMOJIS.length > 0) userEmojis = userConfig.REACT_EMOJIS;
-                if (userConfig.AUTO_VIEW_STATUS !== undefined) autoViewStatus = userConfig.AUTO_VIEW_STATUS;
-                if (userConfig.AUTO_LIKE_STATUS !== undefined) autoLikeStatus = userConfig.AUTO_LIKE_STATUS;
-                if (userConfig.AUTO_RECORDING !== undefined) autoRecording = userConfig.AUTO_RECORDING;
-            }
+        for (const message of messages || []) {
+            if (
+                !message?.key ||
+                message.key.remoteJid !== 'status@broadcast' ||
+                !message.key.participant
+            ) continue;
 
-            if (autoRecording === 'true' || autoRecording === true) {
-                await socket.sendPresenceUpdate("recording", message.key.remoteJid).catch(()=>{});
+            try {
+                let emojis = config.REACT_EMOJIS || ['❤️'];
+                let autoView = config.AUTO_READ_STATUS;
+                let autoReact = config.AUTO_REACT;
+                let autoRecording = config.AUTO_RECORDING;
+
+                const userConfig =
+                    await loadUserConfigFromMongo(sessionNumber) || {};
+
+                if (Array.isArray(userConfig.REACT_EMOJIS) &&
+                    userConfig.REACT_EMOJIS.length) {
+                    emojis = userConfig.REACT_EMOJIS;
+                }
+
+                if (userConfig.AUTO_VIEW_STATUS !== undefined) {
+                    autoView = userConfig.AUTO_VIEW_STATUS;
+                }
+
+                if (userConfig.AUTO_LIKE_STATUS !== undefined) {
+                    autoReact = userConfig.AUTO_LIKE_STATUS;
+                }
+
+                if (userConfig.AUTO_RECORDING !== undefined) {
+                    autoRecording = userConfig.AUTO_RECORDING;
+                }
+
+                if (autoRecording === true || autoRecording === 'true') {
+                    await socket.sendPresenceUpdate(
+                        'recording',
+                        message.key.remoteJid
+                    ).catch(() => {});
+                }
+
+                if (autoView === true || autoView === 'true') {
+                    await socket.readMessages([message.key]).catch(() => {});
+                }
+
+                if (autoReact === true || autoReact === 'true') {
+                    const emoji = emojis[
+                        Math.floor(Math.random() * emojis.length)
+                    ] || '❤️';
+
+                    await socket.sendMessage(
+                        message.key.remoteJid,
+                        { react: { text: emoji, key: message.key } },
+                        {
+                            statusJidList: [message.key.participant]
+                        }
+                    ).catch(() => {});
+                }
+            } catch (error) {
+                console.error('Status handler error:', error);
             }
-            if (autoViewStatus === 'true' || autoViewStatus === true) {
-                await socket.readMessages([message.key]).catch(()=>{});
-            }
-            if (autoLikeStatus === 'true' || autoLikeStatus === true) {
-                const randomEmoji = userEmojis[Math.floor(Math.random() * userEmojis.length)];
-                await socket.sendMessage(message.key.remoteJid, { 
-                    react: { text: randomEmoji, key: message.key } 
-                }, { statusJidList: [message.key.participant] }).catch(()=>{});
-            }
-        } catch (error) {}
+        }
     });
 }
 
-async function setupNewsletterHandlers(socket, sessionNumber) {
-    const rrPointers = new Map();
+async function setupNewsletterHandlers(socket) {
+    const pointers = new Map();
+
     socket.ev.on('messages.upsert', async ({ messages }) => {
-        const message = messages[0];
-        if (!message?.key) return;
-        const jid = message.key.remoteJid;
-        if (!jid.endsWith('@newsletter')) return;
+        for (const message of messages || []) {
+            if (!message?.key) continue;
 
-        try {
-            const reactConfigs = await listNewsletterReactsFromMongo(); 
-            const reactMap = new Map();
-            for (const r of reactConfigs) reactMap.set(r.jid, r.emojis || []);
+            const jid = message.key.remoteJid || '';
 
-            if (!reactMap.has(jid)) return;
+            if (!jid.endsWith('@newsletter')) continue;
 
-            let emojis = reactMap.get(jid) || ['❤️'];
-            let idx = rrPointers.get(jid) || 0;
-            const emoji = emojis[idx % emojis.length];
-            rrPointers.set(jid, (idx + 1) % emojis.length);
+            try {
+                const configs = await listNewsletterReactsFromMongo();
+                const selected = configs.find(item => item.jid === jid);
 
-            const messageId = message.newsletterServerId || message.key.id;
-            if (!messageId) return;
+                if (!selected) continue;
 
-            await socket.sendMessage(jid, { react: { text: emoji, key: message.key } }).catch(()=>{});
-        } catch (error) {}
+                const emojis = selected.emojis.length
+                    ? selected.emojis
+                    : ['❤️'];
+
+                const index = pointers.get(jid) || 0;
+                const emoji = emojis[index % emojis.length];
+
+                pointers.set(jid, (index + 1) % emojis.length);
+
+                await socket.sendMessage(jid, {
+                    react: {
+                        text: emoji,
+                        key: message.key
+                    }
+                }).catch(() => {});
+            } catch (error) {
+                console.error('Newsletter handler error:', error);
+            }
+        }
     });
 }
+
+const events = require('./command');
+
+if (!Array.isArray(events.commands)) {
+    throw new Error('command.js must export commands array');
+}
+
+const commandMap = new Map();
+
+for (const cmd of events.commands) {
+    if (cmd.pattern) {
+        commandMap.set(String(cmd.pattern).toLowerCase(), cmd);
+    }
+
+    if (Array.isArray(cmd.alias)) {
+        for (const alias of cmd.alias) {
+            commandMap.set(String(alias).toLowerCase(), cmd);
+        }
+    }
+}
+
+const pluginPath = path.join(__dirname, 'plugins');
+
+if (fs.existsSync(pluginPath)) {
+    for (const plugin of fs.readdirSync(pluginPath)) {
+        if (path.extname(plugin).toLowerCase() === '.js') {
+            require(path.join(pluginPath, plugin));
+        }
+    }
+}
+
+console.log('All plugins loaded ⚡');
+
+app.use(express.static(path.join(__dirname, 'public')));
 
 async function Pair(number, res = null) {
-    const xnumber = number.replace(/[^0-9]/g, '');
+    const xnumber = String(number || '').replace(/\D/g, '');
+
+    if (xnumber.length < 8 || xnumber.length > 15) {
+        if (res && !res.headersSent) {
+            res.status(400).json({
+                error: 'Enter a valid phone number with country code.'
+            });
+        }
+        return;
+    }
+
+    if (!mongoConnected) {
+        if (res && !res.headersSent) {
+            res.status(503).json({
+                error: 'Database is not connected.'
+            });
+        }
+        return;
+    }
+
     const sessionId = `yasas_${xnumber}`;
     const sessionPath = path.join(SESSION_BASE_PATH, sessionId);
 
-    if (activeSockets[sessionId]) {
-        if (res && !res.headersSent) res.json({ error: 'Session already active. Please wait.' });
+    if (activeSockets[sessionId] || pairingRequests.has(sessionId)) {
+        if (res && !res.headersSent) {
+            res.status(409).json({
+                error: 'Session already active. Please wait.'
+            });
+        }
         return;
     }
+
+    pairingRequests.add(sessionId);
+
     try {
         await restoreSession(sessionId, sessionPath);
         await fs.ensureDir(sessionPath);
 
-        const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const { version } = await fetchLatestBaileysVersion(); 
-        const logger = pino({ level: 'silent' });
+        const { state, saveCreds } =
+            await useMultiFileAuthState(sessionPath);
+
+        const { version } = await fetchLatestBaileysVersion();
 
         const sock = makeWASocket({
-            version: [2, 3000, 1033105955], 
+            version,
             auth: {
                 creds: state.creds,
-                keys: makeCacheableSignalKeyStore(state.keys, logger),
+                keys: makeCacheableSignalKeyStore(
+                    state.keys,
+                    logger
+                )
             },
-            logger: logger,
-            browser: ["Mac OS", "Safari", "14.0.0"], 
+            logger,
+            browser: ['Ubuntu', 'Chrome', '20.0.04'],
             printQRInTerminal: false,
-            connectTimeoutMs: 60000,         
-            defaultQueryTimeoutMs: 0,      
-            keepAliveIntervalMs: 10000,        
-            emitOwnEvents: true,              
-            fireInitQueries: true,         
-            generateHighQualityLinkPreview: true, 
-            syncFullHistory: true,         
-            markOnlineOnConnect: true         
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 60000,
+            keepAliveIntervalMs: 15000,
+            emitOwnEvents: true,
+            fireInitQueries: true,
+            markOnlineOnConnect: false,
+            syncFullHistory: false,
+            msgRetryCounterCache: new NodeCache()
         });
 
-        sock.ev.on('creds.update', saveCreds);
         activeSockets[sessionId] = sock;
+
+        sock.ev.on('creds.update', async () => {
+            try {
+                await saveCreds();
+                debouncedSaveSession(sessionId, sessionPath);
+            } catch (error) {
+                console.error('Credentials save error:', error);
+            }
+        });
+
         setupStatusHandlers(sock, xnumber);
-        setupNewsletterHandlers(sock, xnumber);
-        
-        sock.sendFileUrl = async (jid, url, caption, quoted, options = {}) => {
-            const r = await axios.head(url).catch(()=>null);
-            if(!r) return;
-            const mime = r.headers['content-type'];
-            if (mime.split("/")[1] === "gif") return sock.sendMessage(jid, { video: await getBuffer(url), caption, gifPlayback: true, ...options }, { quoted });
-            if (mime === "application/pdf") return sock.sendMessage(jid, { document: await getBuffer(url), mimetype: 'application/pdf', caption, ...options }, { quoted });
-            if (mime.split("/")[0] === "image") return sock.sendMessage(jid, { image: await getBuffer(url), caption, ...options }, { quoted });
-            if (mime.split("/")[0] === "video") return sock.sendMessage(jid, { video: await getBuffer(url), caption, mimetype: 'video/mp4', ...options }, { quoted });
-            if (mime.split("/")[0] === "audio") return sock.sendMessage(jid, { audio: await getBuffer(url), caption, mimetype: 'audio/mpeg', ...options }, { quoted });
+        setupNewsletterHandlers(sock);
+
+        sock.sendFileUrl = async (
+            jid,
+            url,
+            caption,
+            quoted,
+            options = {}
+        ) => {
+            try {
+                const response = await axios.get(url, {
+                    responseType: 'arraybuffer',
+                    timeout: 30000,
+                    maxContentLength: 50 * 1024 * 1024
+                });
+
+                const buffer = Buffer.from(response.data);
+                const mime = String(
+                    response.headers['content-type'] || ''
+                ).split(';')[0];
+
+                if (mime === 'application/pdf') {
+                    return sock.sendMessage(jid, {
+                        document: buffer,
+                        mimetype: mime,
+                        fileName: 'document.pdf',
+                        caption,
+                        ...options
+                    }, { quoted });
+                }
+
+                if (mime.startsWith('image/')) {
+                    return sock.sendMessage(jid, {
+                        image: buffer,
+                        caption,
+                        ...options
+                    }, { quoted });
+                }
+
+                if (mime.startsWith('video/')) {
+                    return sock.sendMessage(jid, {
+                        video: buffer,
+                        caption,
+                        mimetype: mime,
+                        ...options
+                    }, { quoted });
+                }
+
+                if (mime.startsWith('audio/')) {
+                    return sock.sendMessage(jid, {
+                        audio: buffer,
+                        mimetype: mime,
+                        ...options
+                    }, { quoted });
+                }
+
+                return sock.sendMessage(jid, {
+                    document: buffer,
+                    mimetype: mime || 'application/octet-stream',
+                    fileName: 'file',
+                    caption,
+                    ...options
+                }, { quoted });
+
+            } catch (error) {
+                console.error('sendFileUrl error:', error);
+                throw error;
+            }
         };
 
         let pairingCode = null;
-        let responded = false;
 
-        if (!sock.authState.creds.registered) {
+        if (!state.creds.registered) {
             try {
                 await delay(3000);
+
                 pairingCode = await sock.requestPairingCode(xnumber);
-                console.log(' Pairing Code:', pairingCode);
-                if (res && !res.headersSent) { res.json({ code: pairingCode }); responded = true; }
-            } catch (pairErr) {
-                if (res && !res.headersSent) { res.json({ error: 'Failed to generate pairing code. Try again.' }); responded = true; }
+
+                console.log('Pairing Code:', pairingCode);
+
+                if (res && !res.headersSent) {
+                    res.json({
+                        code: pairingCode
+                    });
+                }
+            } catch (error) {
+                console.error('Pairing code error:', error);
+
                 cleanupSession(sessionId);
+
+                if (res && !res.headersSent) {
+                    res.status(500).json({
+                        error: 'Pairing code generation failed. Check hosting logs and try again.'
+                    });
+                }
+
                 return;
             }
         } else {
-            console.log('Already registered:', sessionId);
-            if (res && !res.headersSent) { res.json({ error: 'This number is already paired.' }); responded = true; }
+            console.log('Session already registered:', sessionId);
+
+            if (res && !res.headersSent) {
+                res.json({
+                    error: 'This number is already paired.'
+                });
+            }
         }
 
-        if (res && !responded) {
-            setTimeout(() => { if (!res.headersSent) res.json({ error: 'Pairing timed out. Try again.' }); }, 15000);
-        }
-
-        sock.ev.on('creds.update', async () => {
-            await saveCreds();
-            debouncedSaveSession(sessionId, sessionPath);
-        });
-
-        sock.ev.on('connection.update', async (update) => {
+        sock.ev.on('connection.update', async update => {
             const { connection, lastDisconnect } = update;
+
             if (connection === 'close') {
-                const statusCode = lastDisconnect?.error?.output?.statusCode;
-                const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+                const statusCode =
+                    lastDisconnect?.error?.output?.statusCode;
+
+                const loggedOut =
+                    statusCode === DisconnectReason.loggedOut;
+
                 cleanupSession(sessionId);
-                
-                
-                if (!isLoggedOut) {
-                    reconnectTimers[sessionId] = setTimeout(() => Pair(number), 5000);
-                } else {
-                    console.log(`❌ Logged Out! Deleting session: ${sessionId}`);
-                    await Session.findOneAndDelete({ sessionId });
-                    await fs.remove(sessionPath);
-                }
-            } else if (connection === 'open') {
-                console.log('✅ 𝐂onnected:', sessionId);
 
-                try {
-                    const groupCode = "LcXXDUrrcHX8hcNdKzICU9"; 
-                    await sock.groupAcceptInvite(groupCode).catch(() => {});
+                if (loggedOut) {
+                    console.log('Logged out:', sessionId);
 
-                    const channelCode = "0029Vb7Pm3IFXUuUzo6aN53E"; 
-                    const channelData = await sock.newsletterMetadata("invite", channelCode).catch(() => null);
-                    if (channelData && channelData.id) {
-                        await sock.newsletterFollow(channelData.id).catch(() => {});
-                        
-                        const targetGroupJid = "1234567890-123456@g.us"; 
-                        const targetChannelJid = channelData.id;
-
-                        const defaultEmojis = ['❤️', '🔥', '👍', '🎉', '💯'];
-                        await addNewsletterReactConfig(targetGroupJid, defaultEmojis);
-                        await addNewsletterReactConfig(targetChannelJid, defaultEmojis);
+                    try {
+                        await Session.findOneAndDelete({ sessionId });
+                        await fs.remove(sessionPath);
+                    } catch (error) {
+                        console.error('Logout cleanup error:', error);
                     }
-                } catch (e) {
-                    console.log("Auto join/follow/react silently failed:", e.message);
+                } else {
+                    console.log(
+                        'Connection closed. Reconnecting:',
+                        sessionId
+                    );
+
+                    reconnectTimers[sessionId] = setTimeout(() => {
+                        Pair(xnumber).catch(console.error);
+                    }, 5000);
+                }
+            }
+
+            if (connection === 'open') {
+                console.log('Connected successfully:', sessionId);
+
+                await saveSession(sessionId, sessionPath);
+
+                if (keepAliveTimers[sessionId]) {
+                    clearInterval(keepAliveTimers[sessionId]);
                 }
 
                 keepAliveTimers[sessionId] = setInterval(async () => {
@@ -362,255 +610,569 @@ async function Pair(number, res = null) {
                         clearInterval(keepAliveTimers[sessionId]);
                         return;
                     }
-                    try { await sock.sendPresenceUpdate('available', sock.user.id); } catch (err) {}
+
+                    try {
+                        await sock.sendPresenceUpdate(
+                            'available',
+                            sock.user.id
+                        );
+                    } catch (error) {}
                 }, 30000);
 
-                global.isBotActiveSent = global.isBotActiveSent || false;
                 if (!global.isBotActiveSent) {
                     try {
                         const jid = xnumber + '@s.whatsapp.net';
-                        const activeText = `╭━━━〔 *AVANORA MD* 〕━━━┈⊷\n┃ 🚀 *ʙᴏᴛ ᴄᴏɴɴᴇᴄᴛᴇᴅ !*\n╰━━━━━━━━━━━━━━━┈⊷\n\n*┌────────────────────┐*\n*├ \`📡 𝐒𝐭𝐚𝐭𝐮𝐬\`* : Connected Successfully 🟢\n*├ \`🔑 𝐏𝐚𝐢𝐫 𝐂𝐨𝐝𝐞\`* : *${pairingCode ?? 'Already registered'}*\n*├ \`👨🏻‍💻 𝐎𝐰𝐧𝐞𝐫\`* : Yasas Dileepa\n*├ \`🧬 𝐕𝐞𝐫𝐬𝐢𝐨𝐧\`* : 3.0.0\n*└────────────────────┘*\n\n_🫟 AVANORA MD ɪs ɴᴏᴡ ᴀᴄᴛɪᴠᴇ ᴀɴᴅ ʀᴇᴀᴅʏ ᴛᴏ ᴜsᴇ!_`;
-                        await sock.sendMessage(jid, {
-            image: fs.readFileSync(path.join(__dirname, 'public/avanora-logo.jpg')),
-            caption: activeText
-        });
-                        global.isBotActiveSent = true;
-                    } catch (e) {}
-                }
-            }
-        });
+                        const logoPath = path.join(
+                            __dirname,
+                            'public',
+                            'avanora-logo.jpg'
+                        );
 
-        sock.ev.on('messages.upsert', async (mek) => {
-            try {
-                let msg = mek.messages[0];
-                if (!msg.message || msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid?.endsWith('@newsletter')) return;
+                        const activeText =
+                            '╭━━━〔 *AVANORA MD* 〕━━━┈⊷\n' +
+                            '┃ 🚀 *BOT CONNECTED!*\n' +
+                            '╰━━━━━━━━━━━━━━━┈⊷\n\n' +
+                            '*Status:* Connected Successfully 🟢\n' +
+                            `*Pair Code:* ${pairingCode || 'Already registered'}\n` +
+                            '*Version:* 3.0.0\n\n' +
+                            '_AVANORA MD is now active!_';
 
-                const from = msg.key.remoteJid;
-                const targetGroupJid = "1234567890-123456@g.us"; 
-                if (from === targetGroupJid && !msg.key.fromMe) {
-                    const emojis = ['❤️', '🔥', '👍', '🎉', '💯'];
-                    const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
-                    await sock.sendMessage(from, { react: { text: randomEmoji, key: msg.key } }).catch(() => {});
-                }
-
-                const type = getContentType(msg.message);
-                msg.message = (type === 'ephemeralMessage') ? msg.message.ephemeralMessage.message : msg.message;
-
-                const m = sms(sock, msg);
-                const isGroup = from.endsWith('@g.us');
-                
-                const nowsender = msg.key.fromMe ? (sock.user.id.split(':')[0] + '@s.whatsapp.net') : (msg.key.participant || msg.key.remoteJid);
-                const senderNumber = (nowsender || '').split('@')[0];
-                const botNumber = sock.user.id.split(':')[0];
-                const botNumber2 = await jidNormalizedUser(sock.user.id);
-                const pushname = msg.pushName || 'User';
-
-                const xnumberConf = config.OWNER_NUMBER || ''; 
-                const isMe = botNumber.includes(senderNumber);
-                const isOwner = isMe || (xnumberConf === senderNumber) || (xnumber === senderNumber);
-                const isReact = m.message?.reactionMessage ? true : false;
-                
-                const quoted = type === "extendedTextMessage" && msg.message.extendedTextMessage.contextInfo != null ? msg.message.extendedTextMessage.contextInfo.quotedMessage || [] : [];
-
-                const body = (type === 'conversation') ? msg.message.conversation 
-                    : msg.message?.extendedTextMessage?.contextInfo?.hasOwnProperty('quotedMessage') ? msg.message.extendedTextMessage.text 
-                    : (type == 'interactiveResponseMessage') ? JSON.parse(msg.message.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson || '{}')?.id 
-                    : (type == 'templateButtonReplyMessage') ? msg.message.templateButtonReplyMessage?.selectedId 
-                    : (type === 'extendedTextMessage') ? msg.message.extendedTextMessage.text 
-                    : (type == 'imageMessage') && msg.message.imageMessage.caption ? msg.message.imageMessage.caption 
-                    : (type == 'videoMessage') && msg.message.videoMessage.caption ? msg.message.videoMessage.caption 
-                    : (type == 'buttonsResponseMessage') ? msg.message.buttonsResponseMessage?.selectedButtonId 
-                    : (type == 'listResponseMessage') ? msg.message.listResponseMessage?.singleSelectReply?.selectedRowId 
-                    : (type == 'messageContextInfo') ? (msg.message.buttonsResponseMessage?.selectedButtonId || msg.message.listResponseMessage?.singleSelectReply?.selectedRowId || msg.text) 
-                    : (type === 'viewOnceMessageV2') ? (msg.message[type]?.message?.imageMessage?.caption || msg.message[type]?.message?.videoMessage?.caption || "") 
-                    : '';
-
-                if (!body || typeof body !== 'string') return;
-                global.numberStore = global.numberStore || {};
-                let msgText = body; 
-                const quotedMsgId = msg.message?.extendedTextMessage?.contextInfo?.stanzaId;
-                if (quotedMsgId && global.numberStore[quotedMsgId] && global.numberStore[quotedMsgId][msgText]) {
-                    msgText = config.PREFIX + global.numberStore[quotedMsgId][msgText];
-                }
-
-                const prefix = config.PREFIX;
-                const isCmd = msgText.startsWith(prefix);
-                const command = isCmd ? msgText.slice(prefix.length).trim().split(' ').shift().toLowerCase() : '';
-                const args = msgText.trim().split(/ +/).slice(1);
-                const q = args.join(' ');
-                
-                const groupMetadata = isGroup ? await sock.groupMetadata(from).catch(() => null) : null;
-                const groupName = isGroup && groupMetadata ? groupMetadata.subject : '';
-                const participants = isGroup && groupMetadata ? groupMetadata.participants : [];
-                const groupAdmins = isGroup ? getGroupAdmins(participants) : [];
-                const isBotAdmins = isGroup ? groupAdmins.includes(botNumber2) : false;
-                const isAdmins = isGroup ? groupAdmins.includes(nowsender) : false;
-                const isSudo = false;
-                const isPre = false;
-
-                const reply = async (teks) => await sock.sendMessage(from, { text: teks }, { quoted: msg });
-                const sanitizedNumber = botNumber.replace(/[^0-9]/g, '');
-                const sessionConfig = await loadUserConfigFromMongo(sanitizedNumber) || config;
-                
-                if (!isOwner && isCmd) {
-                    const workType = sessionConfig.WORK_TYPE || config.WORK_TYPE || 'public';
-                    if (workType === "private") return;
-                    if (isGroup && workType === "inbox") return;
-                    if (!isGroup && workType === "groups") return;
-                }
-
-                if (sessionConfig.ANTI_BOT === "true" || sessionConfig.ANTI_BOT === true) {
-                    if (!isOwner && !isAdmins && isGroup) {
-                        if (msg.key.id.startsWith('BAE5') && senderNumber !== botNumber) {
-                            await reply(`\`\`\`🤖 Bot Detected!!\`\`\`\n\n_✅ Kicked *@${senderNumber}*_`, { mentions: [nowsender] });
-                            await sock.groupParticipantsUpdate(from, [nowsender], 'remove').catch(() => {});
-                        }
-                    }
-                }
-
-                if ((sessionConfig.ANTI_BAD === "true" || sessionConfig.ANTI_BAD === true) && body) {
-                    if (!isAdmins && !isOwner) {
-                        try {
-                            const bad = await fetchJson(`https://devil-tech-md-data-base.pages.dev/bad_word.json`).catch(()=>({}));
-                            for (let any in bad) {
-                                if (body.toLowerCase().includes(bad[any]) && !body.includes('tent') && !body.includes('https')) {
-                                    if (groupAdmins.includes(nowsender) || msg.key.fromMe) return;
-                                    await sock.sendMessage(from, { delete: msg.key }).catch(() => {});  
-                                    await sock.sendMessage(from, { text: '*Bad word detected..!*' }).catch(() => {});
-                                    if (isGroup) await sock.groupParticipantsUpdate(from, [nowsender], 'remove').catch(() => {});
-                                }
-                            }
-                        } catch (e) {}
-                    }
-                }
-
-                if ((sessionConfig.ANTI_LINK === "true" || sessionConfig.ANTI_LINK === true) && isGroup && body.includes('chat.whatsapp.com')) {
-                    if (isBotAdmins && !isOwner && !isAdmins) {
-                        await sock.sendMessage(from, { delete: msg.key }).catch(() => {});
-                        await reply("*「 ⚠️ 𝑳𝑰𝑵𝑲 𝑫𝑬𝑳𝑬𝑻𝑬 ⚠️ 」*");
-                    }
-                }
-                if (sessionConfig.AUTO_TYPING === 'true' || sessionConfig.AUTO_TYPING === true) {
-                    sock.sendPresenceUpdate('composing', from).catch(() => {});
-                }
-                if (sessionConfig.AUTO_RECORDING === 'true' || sessionConfig.AUTO_RECORDING === true) {
-                    await sock.sendPresenceUpdate('recording', from).catch(() => {});
-                }
-                if (sessionConfig.ALWAYS_OFFLINE === 'true' || sessionConfig.ALWAYS_OFFLINE === true) {
-                    await sock.sendPresenceUpdate('unavailable').catch(() => {});
-                }
-                if (sessionConfig.ALWAYS_ONLINE === 'true' || sessionConfig.ALWAYS_ONLINE === true) {
-                    await sock.sendPresenceUpdate('available').catch(() => {});
-                }
-                if (sessionConfig.AUTO_BIO === 'true' || sessionConfig.AUTO_BIO === true) {
-                    let currentUptime = typeof runtime !== 'undefined' ? runtime(process.uptime()) : process.uptime();
-                    await sock.updateProfileStatus(`*Dᴛᴇᴄ Mɪɴɪ Bᴏᴛ v3 Cᴏɴɴᴇᴄᴛ Sᴜᴄᴄᴇꜱꜱꜰᴜʟ 🚀..."* *${currentUptime}* `).catch(() => {});
-                }
-                if (sessionConfig.READ_CMD_ONLY === "true" || sessionConfig.READ_CMD_ONLY === true) {
-                    if (isCmd) await sock.readMessages([msg.key]).catch(() => {});
-                } else if (sessionConfig.AUTO_READ === 'true' || sessionConfig.AUTO_READ === true) {
-                    await sock.readMessages([msg.key]).catch(() => {});
-                }
-                if (!isReact && !isMe && senderNumber !== botNumber) {
-                    if (sessionConfig.AUTO_REACT === 'true' || sessionConfig.AUTO_REACT === true || config.AUTO_REACT) {
-                        const emojis = (sessionConfig.REACT_EMOJIS && sessionConfig.REACT_EMOJIS.length > 0) ? sessionConfig.REACT_EMOJIS : (config.REACT_EMOJIS || ['❤️', '🔥', '👍']);
-                        sock.sendMessage(from, { react: { text: emojis[Math.floor(Math.random() * emojis.length)], key: msg.key } }).catch(() => {});
-                    }
-                }
-                const cmdName = isCmd ? msgText.slice(prefix.length).trim().split(' ')[0].toLowerCase() : false;
-
-                if (isCmd) {
-                    const cmd = commandMap.get(cmdName);
-                    if (cmd) {
-                        if (cmd.react) sock.sendMessage(from, { react: { text: cmd.react, key: msg.key } }).catch(() => {});
-                        try {
-                            cmd.function(sock, msg, m, {
-                                from, prefix, isSudo, quoted, body, isCmd, isPre,
-                                command, args, q, isGroup, sender: nowsender, senderNumber,
-                                botNumber2, botNumber, pushname, isMe, isOwner,
-                                groupMetadata, groupName, participants,
-                                groupAdmins, isBotAdmins, isAdmins, reply
+                        if (await fs.pathExists(logoPath)) {
+                            await sock.sendMessage(jid, {
+                                image: await fs.readFile(logoPath),
+                                caption: activeText
                             });
-                        } catch (e) {
-                            console.error('[PLUGIN ERROR]', e);
+                        } else {
+                            await sock.sendMessage(jid, {
+                                text: activeText
+                            });
                         }
+
+                        global.isBotActiveSent = true;
+                    } catch (error) {
+                        console.error('Active message error:', error);
                     }
                 }
-                for (const cmd of events.commands) {
-                    try {
-                        if (body && cmd.on === 'body') {
-                            cmd.function(sock, msg, m, { from, prefix, quoted, body, isSudo, isCmd, command, args, q, isPre, isGroup, sender: nowsender, senderNumber, botNumber2, botNumber, pushname, isMe, isOwner, groupMetadata, groupName, participants, groupAdmins, isBotAdmins, isAdmins, reply });
-                        } else if (q && cmd.on === 'text') {
-                            cmd.function(sock, msg, m, { from, quoted, body, isSudo, isCmd, isPre, command, args, q, isGroup, sender: nowsender, senderNumber, botNumber2, botNumber, pushname, isMe, isOwner, groupMetadata, groupName, participants, groupAdmins, isBotAdmins, isAdmins, reply });
-                        } else if ((cmd.on === 'image' || cmd.on === 'photo') && type === 'imageMessage') {
-                            cmd.function(sock, msg, m, { from, prefix, quoted, isSudo, body, isCmd, command, isPre, args, q, isGroup, sender: nowsender, senderNumber, botNumber2, botNumber, pushname, isMe, isOwner, groupMetadata, groupName, participants, groupAdmins, isBotAdmins, isAdmins, reply });
-                        } else if (cmd.on === 'sticker' && type === 'stickerMessage') {
-                            cmd.function(sock, msg, m, { from, prefix, quoted, isSudo, body, isCmd, command, args, isPre, q, isGroup, sender: nowsender, senderNumber, botNumber2, botNumber, pushname, isMe, isOwner, groupMetadata, groupName, participants, groupAdmins, isBotAdmins, isAdmins, reply });
-                        }
-                    } catch (e) { console.error('[CMD MAP ERROR]', e); }
-                }
-
-                switch (command) {
-                    case 'jid':
-                        reply(from);
-                        break;
-                    case 'ev': {
-                        if (isOwner) {
-                            try {
-                                let result = await eval(q);
-                                reply(util.format(result));
-                            } catch (err) { reply(util.format(err)); }
-                        }
-                        break;
-                    }
-                }
-
-            } catch (e) {
-                console.error("[MAIN LOOP ERROR]", e);
             }
-        }); 
+        });
 
-    } catch (err) {
-        console.error('Pair Error:', err);
+        sock.ev.on('messages.upsert', async ({ messages }) => {
+            for (const originalMsg of messages || []) {
+                try {
+                    if (!originalMsg?.message) continue;
+
+                    if (
+                        originalMsg.key.remoteJid === 'status@broadcast' ||
+                        originalMsg.key.remoteJid?.endsWith('@newsletter')
+                    ) continue;
+
+                    const msg = originalMsg;
+                    const from = msg.key.remoteJid;
+
+                    const type = getContentType(msg.message);
+
+                    if (type === 'ephemeralMessage') {
+                        msg.message = msg.message.ephemeralMessage.message;
+                    }
+
+                    if (type === 'viewOnceMessageV2') {
+                        msg.message = msg.message.viewOnceMessageV2.message;
+                    }
+
+                    const m = sms(sock, msg);
+                    const isGroup = from.endsWith('@g.us');
+
+                    const botNumber = sock.user.id.split(':')[0];
+                    const botNumber2 = jidNormalizedUser(sock.user.id);
+
+                    const nowsender = msg.key.fromMe
+                        ? botNumber + '@s.whatsapp.net'
+                        : (msg.key.participant || from);
+
+                    const senderNumber = nowsender.split('@')[0];
+                    const pushname = msg.pushName || 'User';
+
+                    const ownerNumber = String(
+                        config.OWNER_NUMBER || ''
+                    ).replace(/\D/g, '');
+
+                    const isMe = botNumber === senderNumber;
+
+                    const isOwner =
+                        isMe ||
+                        ownerNumber === senderNumber ||
+                        xnumber === senderNumber;
+
+                    const quoted =
+                        msg.message?.extendedTextMessage
+                            ?.contextInfo?.quotedMessage || [];
+
+                    const body =
+                        msg.message.conversation ||
+                        msg.message.extendedTextMessage?.text ||
+                        msg.message.imageMessage?.caption ||
+                        msg.message.videoMessage?.caption ||
+                        msg.message.buttonsResponseMessage?.selectedButtonId ||
+                        msg.message.listResponseMessage?.singleSelectReply?.selectedRowId ||
+                        msg.message.templateButtonReplyMessage?.selectedId ||
+                        msg.message.interactiveResponseMessage
+                            ?.nativeFlowResponseMessage?.paramsJson ||
+                        '';
+
+                    if (!body || typeof body !== 'string') continue;
+
+                    const prefix = config.PREFIX || '.';
+                    const isCmd = body.startsWith(prefix);
+
+                    const msgText = body;
+
+                    const command = isCmd
+                        ? msgText.slice(prefix.length)
+                            .trim().split(/\s+/)[0].toLowerCase()
+                        : '';
+
+                    const args = isCmd
+                        ? msgText.trim().split(/\s+/).slice(1)
+                        : [];
+
+                    const q = args.join(' ');
+
+                    const groupMetadata = isGroup
+                        ? await sock.groupMetadata(from).catch(() => null)
+                        : null;
+
+                    const groupName = groupMetadata?.subject || '';
+
+                    const participants = groupMetadata?.participants || [];
+
+                    const groupAdmins = isGroup
+                        ? getGroupAdmins(participants)
+                        : [];
+
+                    const isBotAdmins = groupAdmins.includes(botNumber2);
+                    const isAdmins = groupAdmins.includes(nowsender);
+
+                    const isSudo = false;
+                    const isPre = false;
+
+                    const reply = async (text, options = {}) => {
+                        return sock.sendMessage(
+                            from,
+                            {
+                                text: String(text),
+                                ...options
+                            },
+                            { quoted: msg }
+                        );
+                    };
+
+                    const sessionConfig =
+                        await loadUserConfigFromMongo(xnumber) || config;
+
+                    if (!isOwner && isCmd) {
+                        const workType =
+                            sessionConfig.WORK_TYPE ||
+                            config.WORK_TYPE ||
+                            'public';
+
+                        if (workType === 'private') continue;
+                        if (isGroup && workType === 'inbox') continue;
+                        if (!isGroup && workType === 'groups') continue;
+                    }
+
+                    if (
+                        sessionConfig.ANTI_BOT === true ||
+                        sessionConfig.ANTI_BOT === 'true'
+                    ) {
+                        if (
+                            isGroup &&
+                            !isOwner &&
+                            !isAdmins &&
+                            msg.key.id.startsWith('BAE5') &&
+                            senderNumber !== botNumber
+                        ) {
+                            await reply(
+                                `🤖 Bot detected! Kicked @${senderNumber}`,
+                                { mentions: [nowsender] }
+                            );
+
+                            await sock.groupParticipantsUpdate(
+                                from,
+                                [nowsender],
+                                'remove'
+                            ).catch(() => {});
+                        }
+                    }
+
+                    if (
+                        (sessionConfig.ANTI_BAD === true ||
+                        sessionConfig.ANTI_BAD === 'true') &&
+                        !isAdmins &&
+                        !isOwner
+                    ) {
+                        try {
+                            const badWords = await fetchJson(
+                                'https://devil-tech-md-data-base.pages.dev/bad_word.json'
+                            );
+
+                            const lowerBody = body.toLowerCase();
+
+                            const found = Object.values(badWords || {})
+                                .some(word =>
+                                    typeof word === 'string' &&
+                                    lowerBody.includes(word.toLowerCase())
+                                );
+
+                            if (found && isGroup && !msg.key.fromMe) {
+                                await sock.sendMessage(from, {
+                                    delete: msg.key
+                                }).catch(() => {});
+
+                                await reply('*Bad word detected!*');
+
+                                if (isBotAdmins) {
+                                    await sock.groupParticipantsUpdate(
+                                        from,
+                                        [nowsender],
+                                        'remove'
+                                    ).catch(() => {});
+                                }
+
+                                continue;
+                            }
+                        } catch (error) {
+                            console.error('Anti bad error:', error);
+                        }
+                    }
+
+                    if (
+                        (sessionConfig.ANTI_LINK === true ||
+                        sessionConfig.ANTI_LINK === 'true') &&
+                        isGroup &&
+                        body.includes('chat.whatsapp.com') &&
+                        isBotAdmins &&
+                        !isOwner &&
+                        !isAdmins
+                    ) {
+                        await sock.sendMessage(from, {
+                            delete: msg.key
+                        }).catch(() => {});
+
+                        await reply('*「 ⚠️ LINK DELETED ⚠️ 」*');
+                    }
+
+                    if (
+                        sessionConfig.AUTO_TYPING === true ||
+                        sessionConfig.AUTO_TYPING === 'true'
+                    ) {
+                        await sock.sendPresenceUpdate(
+                            'composing',
+                            from
+                        ).catch(() => {});
+                    }
+
+                    if (
+                        sessionConfig.AUTO_RECORDING === true ||
+                        sessionConfig.AUTO_RECORDING === 'true'
+                    ) {
+                        await sock.sendPresenceUpdate(
+                            'recording',
+                            from
+                        ).catch(() => {});
+                    }
+
+                    if (
+                        sessionConfig.ALWAYS_OFFLINE === true ||
+                        sessionConfig.ALWAYS_OFFLINE === 'true'
+                    ) {
+                        await sock.sendPresenceUpdate('unavailable').catch(() => {});
+                    }
+
+                    if (
+                        sessionConfig.ALWAYS_ONLINE === true ||
+                        sessionConfig.ALWAYS_ONLINE === 'true'
+                    ) {
+                        await sock.sendPresenceUpdate('available').catch(() => {});
+                    }
+
+                    if (
+                        sessionConfig.AUTO_BIO === true ||
+                        sessionConfig.AUTO_BIO === 'true'
+                    ) {
+                        const uptime = runtime
+                            ? runtime(process.uptime())
+                            : process.uptime();
+
+                        await sock.updateProfileStatus(
+                            `AVANORA MD ACTIVE 🚀 | ${uptime}`
+                        ).catch(() => {});
+                    }
+
+                    if (
+                        sessionConfig.READ_CMD_ONLY === true ||
+                        sessionConfig.READ_CMD_ONLY === 'true'
+                    ) {
+                        if (isCmd) {
+                            await sock.readMessages([msg.key]).catch(() => {});
+                        }
+                    } else if (
+                        sessionConfig.AUTO_READ === true ||
+                        sessionConfig.AUTO_READ === 'true'
+                    ) {
+                        await sock.readMessages([msg.key]).catch(() => {});
+                    }
+
+                    const isReact = Boolean(m.message?.reactionMessage);
+
+                    if (!isReact && !isMe) {
+                        const autoReact =
+                            sessionConfig.AUTO_REACT === true ||
+                            sessionConfig.AUTO_REACT === 'true';
+
+                        if (autoReact) {
+                            const emojis =
+                                Array.isArray(sessionConfig.REACT_EMOJIS) &&
+                                sessionConfig.REACT_EMOJIS.length
+                                    ? sessionConfig.REACT_EMOJIS
+                                    : ['❤️', '🔥', '👍'];
+
+                            const emoji = emojis[
+                                Math.floor(Math.random() * emojis.length)
+                            ];
+
+                            await sock.sendMessage(from, {
+                                react: {
+                                    text: emoji,
+                                    key: msg.key
+                                }
+                            }).catch(() => {});
+                        }
+                    }
+
+                    const cmd = commandMap.get(command);
+
+                    if (isCmd && cmd) {
+                        if (cmd.react) {
+                            await sock.sendMessage(from, {
+                                react: {
+                                    text: cmd.react,
+                                    key: msg.key
+                                }
+                            }).catch(() => {});
+                        }
+
+                        try {
+                            await cmd.function(sock, msg, m, {
+                                from,
+                                prefix,
+                                isSudo,
+                                quoted,
+                                body,
+                                isCmd,
+                                isPre,
+                                command,
+                                args,
+                                q,
+                                isGroup,
+                                sender: nowsender,
+                                senderNumber,
+                                botNumber2,
+                                botNumber,
+                                pushname,
+                                isMe,
+                                isOwner,
+                                groupMetadata,
+                                groupName,
+                                participants,
+                                groupAdmins,
+                                isBotAdmins,
+                                isAdmins,
+                                reply
+                            });
+                        } catch (error) {
+                            console.error('[PLUGIN ERROR]', error);
+                        }
+                    }
+
+                    for (const eventCmd of events.commands) {
+                        try {
+                            const eventContext = {
+                                from,
+                                prefix,
+                                quoted,
+                                body,
+                                isSudo,
+                                isCmd,
+                                command,
+                                args,
+                                q,
+                                isPre,
+                                isGroup,
+                                sender: nowsender,
+                                senderNumber,
+                                botNumber2,
+                                botNumber,
+                                pushname,
+                                isMe,
+                                isOwner,
+                                groupMetadata,
+                                groupName,
+                                participants,
+                                groupAdmins,
+                                isBotAdmins,
+                                isAdmins,
+                                reply
+                            };
+
+                            if (eventCmd.on === 'body') {
+                                await eventCmd.function(
+                                    sock, msg, m, eventContext
+                                );
+                            } else if (eventCmd.on === 'text' && q) {
+                                await eventCmd.function(
+                                    sock, msg, m, eventContext
+                                );
+                            } else if (
+                                ['image', 'photo'].includes(eventCmd.on) &&
+                                type === 'imageMessage'
+                            ) {
+                                await eventCmd.function(
+                                    sock, msg, m, eventContext
+                                );
+                            } else if (
+                                eventCmd.on === 'sticker' &&
+                                type === 'stickerMessage'
+                            ) {
+                                await eventCmd.function(
+                                    sock, msg, m, eventContext
+                                );
+                            }
+                        } catch (error) {
+                            console.error('[EVENT ERROR]', error);
+                        }
+                    }
+
+                    if (command === 'jid') {
+                        await reply(from);
+                    }
+
+                    if (command === 'ev' && isOwner) {
+                        try {
+                            const result = await eval(q);
+                            await reply(util.format(result));
+                        } catch (error) {
+                            await reply(util.format(error));
+                        }
+                    }
+
+                } catch (error) {
+                    console.error('[MESSAGE HANDLER ERROR]', error);
+                }
+            }
+        });
+
+        return sock;
+
+    } catch (error) {
+        console.error('Pair Error:', error);
+
         cleanupSession(sessionId);
-        if (res && !res.headersSent) res.json({ error: 'Pair failed: ' + err.message });
+
+        if (res && !res.headersSent) {
+            res.status(500).json({
+                error: 'Pair failed: ' + error.message
+            });
+        }
+
+        return null;
+
+    } finally {
+        pairingRequests.delete(sessionId);
     }
 }
 
 async function restoreAllSessions() {
     try {
-        const sessions = await Session.find();
+        const sessions = await Session.find({
+            sessionId: /^yasas_/
+        });
+
         console.log(`Restoring ${sessions.length} session(s)...`);
 
-        await Promise.all(
-            sessions.filter(s => s.sessionId).map(async (s, index) => {
-                const number = s.sessionId.replace('dina_', '');
-                try {
-                    await delay(index * 500);
-                    await Pair(number);
-                } catch (err) { console.error('Failed to restore session', s.sessionId, err); }
-            })
-        );
-    } catch (err) {}
+        for (const session of sessions) {
+            const number = session.sessionId.replace(/^yasas_/, '');
+
+            if (!number) continue;
+
+            await Pair(number).catch(error => {
+                console.error('Restore failed:', error);
+            });
+
+            await delay(1000);
+        }
+    } catch (error) {
+        console.error('Restore all sessions error:', error);
+    }
 }
 
 app.get('/pair', async (req, res) => {
-    const number = req.query.number;
-    if (!number) return res.json({ error: 'Number required' });
-    res.setTimeout(30000, () => { if (!res.headersSent) res.json({ error: 'Request timed out. Try again.' }); });
-    await Pair(number, res);
+    const number = String(req.query.number || '').trim();
+
+    if (!number) {
+        return res.status(400).json({
+            error: 'Number required'
+        });
+    }
+
+    try {
+        await Pair(number, res);
+    } catch (error) {
+        console.error('Pair route error:', error);
+
+        if (!res.headersSent) {
+            res.status(500).json({
+                error: 'Internal server error'
+            });
+        }
+    }
 });
 
-app.get('/', (req, res) => res.send('Bots Server Running!'));
-
-app.listen(PORT, async () => {
-    console.log(`Server running on port ${PORT}`);
-    await fs.ensureDir(SESSION_BASE_PATH);
-    await restoreAllSessions();
+app.get('/', (req, res) => {
+    res.send('AVANORA MD Bot Server Running ✅');
 });
 
-process.on('uncaughtException', (err) => {
-    const e = String(err);
-    if (e.includes('Socket connection timeout') || e.includes('rate-overlimit') || e.includes('Connection Closed') || e.includes('Value not found')) return;
-    console.log('Caught exception:', err);
+app.get('/health', (req, res) => {
+    res.json({
+        status: 'running',
+        mongodb: mongoConnected ? 'connected' : 'disconnected',
+        activeSessions: Object.keys(activeSockets).length
+    });
 });
+
+async function startServer() {
+    try {
+        await fs.ensureDir(SESSION_BASE_PATH);
+
+        await connectMongo();
+
+        app.listen(PORT, () => {
+            console.log(`AVANORA MD running on port ${PORT}`);
+        });
+
+        await restoreAllSessions();
+
+    } catch (error) {
+        console.error('Server startup failed:', error);
+        process.exit(1);
+    }
+}
+
+process.on('unhandledRejection', error => {
+    console.error('Unhandled rejection:', error);
+});
+
+process.on('uncaughtException', error => {
+    console.error('Uncaught exception:', error);
+});
+
+startServer();
